@@ -31,6 +31,7 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
     @Published var position: Double = 0
     @Published var isPlaying = false
     @Published var speed: Double = 1
+    @Published var volume: Double = 0.8
     @Published var pitch: Double = 0
     @Published var lowGain: Double = 0
     @Published var midGain: Double = 0
@@ -49,6 +50,7 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
     private var timer: Timer?
     private var audioURL: URL?
     private var playbackStartPosition: Double = 0
+    private var playbackStartSampleTime: AVAudioFramePosition = 0
     private var waveform: [Float] = []
     private var bookmarkURL: URL? {
         guard let audioURL else { return nil }
@@ -63,6 +65,7 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
         eq.bands[2].filterType = .highShelf; eq.bands[2].frequency = 5000
         engine.attach(player); engine.attach(timePitch); engine.attach(eq)
         engine.connect(player, to: timePitch, format: nil); engine.connect(timePitch, to: eq, format: nil); engine.connect(eq, to: engine.mainMixerNode, format: nil)
+        engine.mainMixerNode.outputVolume = Float(volume)
         try? engine.start()
         timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in Task { @MainActor in self?.updatePosition() } }
     }
@@ -102,6 +105,7 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
             let frame = AVAudioFramePosition(position * file.processingFormat.sampleRate)
             guard let buffer = readBuffer(from: frame) else { return }
             playbackStartPosition = position
+            playbackStartSampleTime = 0
             player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil); player.play(); isPlaying = true
         }
     }
@@ -114,11 +118,13 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
     func pause() { player.pause(); isPlaying = false }
     func seek(_ time: Double) {
         position = min(max(0, time), duration); analyze(at: position)
-        guard isPlaying else { return }; player.stop(); isPlaying = false; play()
+        guard isPlaying else { return }
+        player.stop(); isPlaying = false
+        if position < duration { play() }
     }
     private func updatePosition() {
         guard isPlaying, let nodeTime = player.lastRenderTime, let playerTime = player.playerTime(forNodeTime: nodeTime), let file else { return }
-        let elapsed = Double(playerTime.sampleTime) / playerTime.sampleRate
+        let elapsed = Double(playerTime.sampleTime - playbackStartSampleTime) / playerTime.sampleRate
         position = min(duration, playbackStartPosition + elapsed * speed)
         if let loop = activeLoop, position >= loop.end {
             player.stop(); position = loop.start; isPlaying = false; play(); return
@@ -129,7 +135,21 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
         }
         _ = file
     }
-    func setSpeed(_ value: Double) { speed = value; timePitch.rate = Float(value) }
+    func setSpeed(_ value: Double) {
+        if isPlaying,
+           let nodeTime = player.lastRenderTime,
+           let playerTime = player.playerTime(forNodeTime: nodeTime) {
+            updatePosition()
+            playbackStartPosition = position
+            playbackStartSampleTime = playerTime.sampleTime
+        }
+        speed = value
+        timePitch.rate = Float(value)
+    }
+    func setVolume(_ value: Double) {
+        volume = min(max(value, 0), 1)
+        engine.mainMixerNode.outputVolume = Float(volume)
+    }
     func setPitch(_ value: Double) { pitch = value; timePitch.pitch = Float(value * 100) }
     func setEQ() { eq.bands[0].gain = Float(lowGain); eq.bands[1].gain = Float(midGain); eq.bands[2].gain = Float(highGain) }
     func addMarker() { markers.append(Marker(time: position, label: "Marker \(markers.count + 1)")); save() }
@@ -353,11 +373,17 @@ struct ContentView: View {
     }
     private var controls: some View {
         HStack(spacing: 16) {
+            Button { model.seek(0) } label: { Image(systemName: "backward.end.fill") }.help("Go to beginning").disabled(model.duration == 0)
             Button { model.togglePlayback() } label: { Image(systemName: model.isPlaying ? "pause.fill" : "play.fill").font(.title3).frame(width: 44, height: 38) }.buttonStyle(.borderedProminent).keyboardShortcut(.space, modifiers: [])
+            Button { model.seek(model.duration) } label: { Image(systemName: "forward.end.fill") }.help("Go to end").disabled(model.duration == 0)
             Toggle(isOn: $model.repeatTrack) { Image(systemName: "repeat.1") }.toggleStyle(.button).help("Repeat track")
             Button { adjustSpeed(by: -0.1) } label: { Image(systemName: "minus") }.help("Slow down")
             Text(String(format: "%.0f%%", model.speed * 100)).font(.system(.caption, design: .monospaced)).frame(width: 42)
             Button { adjustSpeed(by: 0.1) } label: { Image(systemName: "plus") }.help("Speed up")
+            Image(systemName: model.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill").foregroundStyle(.secondary)
+            Slider(value: Binding(get: { model.volume }, set: { model.setVolume($0) }), in: 0...1)
+                .frame(width: 110)
+                .help("Volume: \(Int(model.volume * 100))%")
             Spacer()
         }
     }
