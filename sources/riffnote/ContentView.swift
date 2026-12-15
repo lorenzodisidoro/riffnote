@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 /// Main window layout and the track timeline.
 struct ContentView: View {
   @EnvironmentObject var model: AudioModel
+  @Environment(\.horizontalSizeClass) var horizontalSizeClass
   @State var loopSelectionMode = false
   @State var loopDragStart: Double?
   @State var loopDragEnd: Double?
@@ -12,7 +13,65 @@ struct ContentView: View {
   @State var analysisPresented = false
   @State var autoSpeedPresented = false
   @State var isDropTarget = false
+  @State var audioImporterPresented = false
   var body: some View {
+    Group {
+      #if os(iOS)
+        if horizontalSizeClass == .compact {
+          compactLayout
+        } else {
+          wideLayout
+        }
+      #else
+        wideLayout
+      #endif
+    }
+    .background(windowBackground)
+    #if os(macOS)
+      .overlay {
+        if isDropTarget {
+          Text("Drop an audio file to open it")
+          .font(.headline)
+          .padding(.horizontal, 22).padding(.vertical, 14)
+          .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+          .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.accentColor, lineWidth: 2))
+          .allowsHitTesting(false)
+        }
+      }
+      .onDrop(of: [UTType.fileURL], isTargeted: $isDropTarget, perform: loadDroppedAudio)
+    #endif
+    #if os(iOS)
+      .fileImporter(
+        isPresented: $audioImporterPresented,
+        allowedContentTypes: [.audio, .movie],
+        allowsMultipleSelection: false,
+        onCompletion: handleAudioImport)
+    #endif
+    .sheet(isPresented: $analysisPresented) {
+      #if os(macOS)
+        analysisPanel.frame(width: 360, height: 620).padding(20)
+      #else
+        ScrollView { analysisPanel }.padding(16)
+      #endif
+    }
+    .sheet(isPresented: $autoSpeedPresented) {
+      #if os(macOS)
+        autoSpeedPanel.frame(width: 380, height: 390).padding(20)
+      #else
+        autoSpeedPanel.padding(16)
+      #endif
+    }
+    .alert(
+      "Error",
+      isPresented: Binding(
+        get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })
+    ) {
+      Button("OK") { model.errorMessage = nil }
+    } message: {
+      Text(model.errorMessage ?? "")
+    }
+  }
+  private var wideLayout: some View {
     VStack(spacing: 0) {
       header
       Divider()
@@ -26,33 +85,24 @@ struct ContentView: View {
         markerPanel.frame(maxWidth: .infinity)
       }.frame(height: 190)
     }
-    .background(Color(nsColor: .windowBackgroundColor))
-    .overlay {
-      if isDropTarget {
-        Text("Drop an audio file to open it")
-          .font(.headline)
-          .padding(.horizontal, 22).padding(.vertical, 14)
-          .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-          .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.accentColor, lineWidth: 2))
-          .allowsHitTesting(false)
+  }
+  private var compactLayout: some View {
+    VStack(spacing: 6) {
+      header
+      compactControls
+      timeline
+      TabView {
+        loopPanel.tabItem { Label("Loops", systemImage: "repeat") }
+        markerPanel.tabItem { Label("Markers", systemImage: "mappin.and.ellipse") }
       }
     }
-    .onDrop(of: [UTType.fileURL], isTargeted: $isDropTarget, perform: loadDroppedAudio)
-    .sheet(isPresented: $analysisPresented) {
-      analysisPanel.frame(width: 360, height: 620).padding(20)
-    }
-    .sheet(isPresented: $autoSpeedPresented) {
-      autoSpeedPanel.frame(width: 380, height: 390).padding(20)
-    }
-    .alert(
-      "Error",
-      isPresented: Binding(
-        get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })
-    ) {
-      Button("OK") { model.errorMessage = nil }
-    } message: {
-      Text(model.errorMessage ?? "")
-    }
+  }
+  private var windowBackground: Color {
+    #if os(macOS)
+      Color(nsColor: .windowBackgroundColor)
+    #else
+      Color(uiColor: .systemBackground)
+    #endif
   }
   private var header: some View {
     HStack(spacing: 14) {
@@ -66,35 +116,64 @@ struct ContentView: View {
       Button {
         analysisPresented = true
       } label: {
-        Label("Analysis", systemImage: "slider.horizontal.3")
+        if horizontalSizeClass == .compact {
+          Image(systemName: "slider.horizontal.3")
+        } else {
+          Label("Analysis", systemImage: "slider.horizontal.3")
+        }
       }
+      .accessibilityLabel("Analysis")
       Button {
-        model.openFile()
+        #if os(macOS)
+          model.openFile()
+        #else
+          audioImporterPresented = true
+        #endif
       } label: {
-        Label("Open Audio", systemImage: "folder")
-      }.keyboardShortcut("o", modifiers: .command).buttonStyle(.borderedProminent)
+        if horizontalSizeClass == .compact {
+          Image(systemName: "folder")
+        } else {
+          Label("Open Audio", systemImage: "folder")
+        }
+      }
+      .accessibilityLabel("Open Audio")
+      .keyboardShortcut("o", modifiers: .command)
+      .buttonStyle(.borderedProminent)
     }.padding(.horizontal, 24).padding(.vertical, 12)
   }
-  private func loadDroppedAudio(_ providers: [NSItemProvider]) -> Bool {
-    guard
-      let provider = providers.first(where: {
-        $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
-      })
-    else { return false }
-    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-      let url: URL?
-      if let droppedURL = item as? URL {
-        url = droppedURL
-      } else if let data = item as? Data {
-        url = URL(dataRepresentation: data, relativeTo: nil)
-      } else {
-        url = nil
+  #if os(macOS)
+    private func loadDroppedAudio(_ providers: [NSItemProvider]) -> Bool {
+      guard
+        let provider = providers.first(where: {
+          $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+        })
+      else { return false }
+      provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+        let url: URL?
+        if let droppedURL = item as? URL {
+          url = droppedURL
+        } else if let data = item as? Data {
+          url = URL(dataRepresentation: data, relativeTo: nil)
+        } else {
+          url = nil
+        }
+        guard let url else { return }
+        Task { @MainActor in model.load(url) }
       }
-      guard let url else { return }
-      Task { @MainActor in model.load(url) }
+      return true
     }
-    return true
-  }
+  #endif
+  #if os(iOS)
+    private func handleAudioImport(_ result: Result<[URL], Error>) {
+      switch result {
+      case .success(let urls):
+        if let url = urls.first { model.load(url) }
+      case .failure(let error):
+        guard (error as NSError).code != NSUserCancelledError else { return }
+        model.errorMessage = error.localizedDescription
+      }
+    }
+  #endif
   private var timeline: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack {
@@ -119,10 +198,18 @@ struct ContentView: View {
             Label("Create Loop", systemImage: "repeat")
           }.controlSize(.small).buttonStyle(.borderedProminent).disabled(loopSelection == nil)
         }
+        if horizontalSizeClass != .compact {
+          Text(
+            loopSelectionMode
+              ? "Drag across the track, then click Create Loop" : "Click the waveform to seek"
+          ).font(.caption).foregroundStyle(.tertiary)
+        }
+      }
+      if horizontalSizeClass == .compact {
         Text(
-          loopSelectionMode
-            ? "Drag across the track, then click Create Loop" : "Click the waveform to seek"
-        ).font(.caption).foregroundStyle(.tertiary)
+          loopSelectionMode ? "Drag across the track to create a loop" : "Tap the waveform to seek"
+        )
+        .font(.caption).foregroundStyle(.tertiary).lineLimit(1)
       }
       GeometryReader { proxy in
         ZStack(alignment: .leading) {

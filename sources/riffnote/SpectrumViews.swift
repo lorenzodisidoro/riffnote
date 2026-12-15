@@ -20,7 +20,12 @@ struct SpectrumView: View {
           context.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(.cyan.opacity(0.8)))
         }
       }
-    }.background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+    }
+    #if os(macOS)
+      .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+    #else
+      .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 6))
+    #endif
   }
 }
 struct PianoKeyboard: View {

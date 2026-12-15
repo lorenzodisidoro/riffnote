@@ -81,6 +81,65 @@ extension ContentView {
       }.listStyle(.plain)
     }.padding(14)
   }
+  var compactControls: some View {
+    VStack(spacing: 8) {
+      HStack(spacing: 30) {
+        Button {
+          model.seek(0)
+        } label: {
+          Image(systemName: "backward.end.fill")
+        }
+        .disabled(model.duration == 0)
+        Button {
+          model.togglePlayback()
+        } label: {
+          Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+            .font(.title3).frame(width: 48, height: 42)
+        }.buttonStyle(.borderedProminent).disabled(model.duration == 0)
+        Button {
+          model.seek(model.duration)
+        } label: {
+          Image(systemName: "forward.end.fill")
+        }
+        .disabled(model.duration == 0)
+        Toggle(isOn: Binding(get: { model.repeatTrack }, set: { model.setRepeatTrack($0) })) {
+          Image(systemName: "repeat.1")
+        }.toggleStyle(.button).disabled(model.duration == 0)
+      }
+      HStack(spacing: 10) {
+        Button {
+          adjustSpeed(by: -0.1)
+        } label: {
+          Image(systemName: "minus")
+        }
+        .disabled(model.duration == 0)
+        Text(String(format: "%.0f%%", model.speed * 100))
+          .font(.system(.caption, design: .monospaced)).frame(width: 44)
+        Button {
+          adjustSpeed(by: 0.1)
+        } label: {
+          Image(systemName: "plus")
+        }
+        .disabled(model.duration == 0)
+        Button {
+          autoSpeedPresented = true
+        } label: {
+          Image(systemName: "speedometer")
+        }
+        .buttonStyle(.bordered)
+        .tint(model.autoSpeedSettings.isEnabled ? .blue : .primary)
+        .disabled(!model.autoSpeedAvailable)
+        .help("Auto Speed")
+      }
+      HStack(spacing: 10) {
+        Image(systemName: model.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+          .foregroundStyle(.secondary)
+        Slider(value: Binding(get: { model.volume }, set: { model.setVolume($0) }), in: 0...1)
+          .disabled(model.duration == 0)
+          .accessibilityLabel("Audio volume")
+      }.padding(.horizontal, 22)
+    }.padding(.vertical, 8)
+  }
   var controls: some View {
     HStack(spacing: 16) {
       Button {

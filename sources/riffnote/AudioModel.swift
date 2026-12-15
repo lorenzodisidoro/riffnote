@@ -2,6 +2,10 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+#if os(macOS)
+  import AppKit
+#endif
+
 /// Observable UI state and the shared AVAudioEngine graph.
 /// Playback, session, tempo, and analysis operations are grouped in extensions.
 @MainActor final class AudioModel: ObservableObject {
@@ -42,6 +46,10 @@ import UniformTypeIdentifiers
   var clickBuffer: AVAudioPCMBuffer?
   var lastScheduledBeat: Int64 = -1
   var waveform: [Float] = []
+  #if os(iOS)
+    nonisolated(unsafe) var audioSessionObserver: NSObjectProtocol?
+    var securityScopedURL: URL?
+  #endif
   var bookmarkURL: URL? {
     guard let audioURL else { return nil }
     let key = audioURL.standardizedFileURL.path.data(using: .utf8)!.base64EncodedString()
@@ -73,24 +81,44 @@ import UniformTypeIdentifiers
     engine.connect(clickPlayer, to: engine.mainMixerNode, format: clickBuffer?.format)
     clickPlayer.volume = Float(metronomeVolume)
     player.volume = Float(volume)
+    #if os(iOS)
+      configureAudioSession()
+    #endif
     try? engine.start()
     timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
       Task { @MainActor in self?.updatePosition() }
     }
   }
+  deinit {
+    #if os(iOS)
+      if let audioSessionObserver {
+        NotificationCenter.default.removeObserver(audioSessionObserver)
+      }
+      securityScopedURL?.stopAccessingSecurityScopedResource()
+    #endif
+  }
   func openFile() {
-    let panel = NSOpenPanel()
-    panel.allowedContentTypes = [.audio, .movie]
-    panel.allowsMultipleSelection = false
-    if panel.runModal() == .OK, let url = panel.url { load(url) }
+    #if os(macOS)
+      let panel = NSOpenPanel()
+      panel.allowedContentTypes = [.audio, .movie]
+      panel.allowsMultipleSelection = false
+      if panel.runModal() == .OK, let url = panel.url { load(url) }
+    #endif
   }
   func load(_ url: URL) {
+    #if os(iOS)
+      let didStartSecurityScope = url.startAccessingSecurityScopedResource()
+    #endif
     do {
+      let audio = try AVAudioFile(forReading: url)
       player.stop()
       clickPlayer.stop()
       engine.stop()
       try engine.start()
-      let audio = try AVAudioFile(forReading: url)
+      #if os(iOS)
+        if let securityScopedURL { securityScopedURL.stopAccessingSecurityScopedResource() }
+        securityScopedURL = didStartSecurityScope ? url : nil
+      #endif
       file = audio
       audioURL = url
       title = url.deletingPathExtension().lastPathComponent
@@ -125,6 +153,9 @@ import UniformTypeIdentifiers
       disableAutoSpeedIfUnavailable()
       analyze(at: 0)
     } catch {
+      #if os(iOS)
+        if didStartSecurityScope { url.stopAccessingSecurityScopedResource() }
+      #endif
       errorMessage = "Could not open the file. Make sure it’s a supported audio file and try again."
     }
   }
