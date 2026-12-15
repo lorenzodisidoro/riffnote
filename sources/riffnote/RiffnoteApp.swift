@@ -23,7 +23,11 @@ struct RiffnoteApp: App {
 
 struct Marker: Codable, Identifiable { var id = UUID(); var time: Double; var label: String }
 struct LoopPoint: Codable, Identifiable { var id = UUID(); var name: String; var start: Double; var end: Double }
-struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint] = [] }
+struct SessionData: Codable {
+    var markers: [Marker] = []; var loops: [LoopPoint] = []; var autoSpeedSettings: AutoSpeedSettings? = nil
+    var bpm: Double? = nil; var bpmIsManual: Bool? = nil; var metronomeEnabled: Bool? = nil
+    var metronomeVolume: Double? = nil
+}
 
 @MainActor final class AudioModel: ObservableObject {
     @Published var title = "No Audio Open"
@@ -42,15 +46,25 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
     @Published var errorMessage: String?
     @Published var selectedLoop: UUID?
     @Published var repeatTrack = false
+    @Published var autoSpeedSettings = AutoSpeedSettings()
+    @Published var bpm: Double = 120
+    @Published var bpmIsManual = false
+    @Published var metronomeEnabled = false
+    @Published var metronomeVolume: Double = 0.7
+    var effectiveMetronomeBPM: Double { bpm * speed }
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
+    private let clickPlayer = AVAudioPlayerNode()
     private let timePitch = AVAudioUnitTimePitch()
     private let eq = AVAudioUnitEQ(numberOfBands: 3)
     private var file: AVAudioFile?
     private var timer: Timer?
     private var audioURL: URL?
     private var playbackStartPosition: Double = 0
-    private var playbackStartSampleTime: AVAudioFramePosition = 0
+    private var playbackStartHostTime: UInt64 = 0
+    private var loopSpeedProgression = LoopSpeedProgression()
+    private var clickBuffer: AVAudioPCMBuffer?
+    private var lastScheduledBeat: Int64 = -1
     private var waveform: [Float] = []
     private var bookmarkURL: URL? {
         guard let audioURL else { return nil }
@@ -63,9 +77,15 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
         eq.bands[0].filterType = .lowShelf; eq.bands[0].frequency = 200
         eq.bands[1].filterType = .parametric; eq.bands[1].frequency = 1000; eq.bands[1].bandwidth = 1
         eq.bands[2].filterType = .highShelf; eq.bands[2].frequency = 5000
-        engine.attach(player); engine.attach(timePitch); engine.attach(eq)
+        engine.attach(player); engine.attach(clickPlayer); engine.attach(timePitch); engine.attach(eq)
         engine.connect(player, to: timePitch, format: nil); engine.connect(timePitch, to: eq, format: nil); engine.connect(eq, to: engine.mainMixerNode, format: nil)
-        engine.mainMixerNode.outputVolume = Float(volume)
+        clickBuffer = Self.makeClickBuffer()
+        // Give the click player an explicit format. Leaving this connection implicit
+        // can make AVAudioEngine renegotiate the mixer format when the second player
+        // starts during active playback.
+        engine.connect(clickPlayer, to: engine.mainMixerNode, format: clickBuffer?.format)
+        clickPlayer.volume = Float(metronomeVolume)
+        player.volume = Float(volume)
         try? engine.start()
         timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in Task { @MainActor in self?.updatePosition() } }
     }
@@ -75,13 +95,17 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
     }
     func load(_ url: URL) {
         do {
-            player.stop(); engine.stop(); try engine.start()
+            player.stop(); clickPlayer.stop(); engine.stop(); try engine.start()
             let audio = try AVAudioFile(forReading: url); file = audio; audioURL = url; title = url.deletingPathExtension().lastPathComponent
             duration = Double(audio.length) / audio.processingFormat.sampleRate; position = 0; isPlaying = false
+            repeatTrack = false
             waveform = Self.makeWaveform(audio)
-            if let path = bookmarkURL, let data = try? Data(contentsOf: path), let session = try? JSONDecoder().decode(SessionData.self, from: data) { markers = session.markers; loops = session.loops }
-            else { markers = []; loops = [] }
-            selectedLoop = nil; analyze(at: 0)
+            if let path = bookmarkURL, let data = try? Data(contentsOf: path), let session = try? JSONDecoder().decode(SessionData.self, from: data) {
+                markers = session.markers; loops = session.loops; autoSpeedSettings = session.autoSpeedSettings ?? AutoSpeedSettings()
+                bpm = session.bpm ?? 120; bpmIsManual = session.bpmIsManual ?? false; metronomeEnabled = false
+                metronomeVolume = min(1, max(0, session.metronomeVolume ?? 0.7)); clickPlayer.volume = Float(metronomeVolume)
+            } else { markers = []; loops = []; autoSpeedSettings = AutoSpeedSettings(); bpm = 120; bpmIsManual = false; metronomeEnabled = false; metronomeVolume = 0.7; clickPlayer.volume = Float(metronomeVolume) }
+            selectedLoop = nil; loopSpeedProgression.reset(); disableAutoSpeedIfUnavailable(); analyze(at: 0)
         } catch { errorMessage = "Could not open the file. Make sure it’s a supported audio file and try again." }
     }
     private static func makeWaveform(_ file: AVAudioFile) -> [Float] {
@@ -101,12 +125,19 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
         guard let file else { return }
         if !engine.isRunning { try? engine.start() }
         if !player.isPlaying {
+            // A player node that reached the end of its scheduled buffer can still
+            // retain its completed render timeline. Reset it before queuing a fresh
+            // buffer so playback starts from a clean sample-time origin.
+            player.stop()
+            clickPlayer.stop()
             if position >= duration { position = 0 }
             let frame = AVAudioFramePosition(position * file.processingFormat.sampleRate)
             guard let buffer = readBuffer(from: frame) else { return }
             playbackStartPosition = position
-            playbackStartSampleTime = 0
-            player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil); player.play(); isPlaying = true
+            lastScheduledBeat = -1
+            player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+            playbackStartHostTime = 0
+            player.play(); isPlaying = true
         }
     }
     private func readBuffer(from frame: AVAudioFramePosition) -> AVAudioPCMBuffer? {
@@ -115,8 +146,11 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
         guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: count) else { return nil }
         do { file.framePosition = frame; try file.read(into: buffer); return buffer } catch { return nil }
     }
-    func pause() { player.pause(); isPlaying = false }
+    func pause() { player.pause(); clickPlayer.pause(); isPlaying = false }
     func seek(_ time: Double) {
+        loopSpeedProgression.reset()
+        clickPlayer.stop()
+        lastScheduledBeat = -1
         position = min(max(0, time), duration); analyze(at: position)
         guard isPlaying else { return }
         player.stop(); isPlaying = false
@@ -124,31 +158,127 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
     }
     private func updatePosition() {
         guard isPlaying, let nodeTime = player.lastRenderTime, let playerTime = player.playerTime(forNodeTime: nodeTime), let file else { return }
-        let elapsed = Double(playerTime.sampleTime - playbackStartSampleTime) / playerTime.sampleRate
+        if playbackStartHostTime == 0 { playbackStartHostTime = nodeTime.hostTime }
+        let elapsed = nodeTime.hostTime >= playbackStartHostTime
+            ? AVAudioTime.seconds(forHostTime: nodeTime.hostTime - playbackStartHostTime)
+            : 0
         position = min(duration, playbackStartPosition + elapsed * speed)
+        scheduleNextMetronomeClick(nodeTime: nodeTime, playerTime: playerTime)
         if let loop = activeLoop, position >= loop.end {
-            player.stop(); position = loop.start; isPlaying = false; play(); return
+            player.stop(); clickPlayer.stop(); lastScheduledBeat = -1; position = loop.start; isPlaying = false
+            if let nextSpeed = loopSpeedProgression.completedLoop(currentSpeed: speed, settings: autoSpeedSettings) { setSpeed(nextSpeed) }
+            play(); return
         }
         if position >= duration {
-            if repeatTrack { player.stop(); position = 0; isPlaying = false; play() }
+            if repeatTrack {
+                player.stop(); clickPlayer.stop(); position = 0; isPlaying = false
+                if let nextSpeed = loopSpeedProgression.completedLoop(currentSpeed: speed, settings: autoSpeedSettings) {
+                    setSpeed(nextSpeed)
+                }
+                play()
+            }
             else { pause(); position = duration }
         }
         _ = file
     }
     func setSpeed(_ value: Double) {
-        if isPlaying,
-           let nodeTime = player.lastRenderTime,
-           let playerTime = player.playerTime(forNodeTime: nodeTime) {
+        if isPlaying, let nodeTime = player.lastRenderTime {
             updatePosition()
             playbackStartPosition = position
-            playbackStartSampleTime = playerTime.sampleTime
+            playbackStartHostTime = player.lastRenderTime?.hostTime ?? nodeTime.hostTime
         }
         speed = value
         timePitch.rate = Float(value)
+        clickPlayer.stop()
+        lastScheduledBeat = -1
+    }
+    func setBPM(_ value: Double, manual: Bool = true) {
+        bpm = min(300, max(30, value.isFinite ? value : 120))
+        bpmIsManual = manual
+        lastScheduledBeat = -1; clickPlayer.stop(); save()
+    }
+    func detectBPM() -> (bpm: Double, confidence: Double)? {
+        guard let file else { return nil }
+        let format = file.processingFormat
+        let chunkFrames: AVAudioFrameCount = 65_536
+        var samples: [Float] = []
+        var frame: AVAudioFramePosition = 0
+        let originalFrame = file.framePosition
+        defer { file.framePosition = originalFrame }
+        do {
+            while frame < file.length {
+                let count = AVAudioFrameCount(min(AVAudioFramePosition(chunkFrames), file.length - frame))
+                guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count) else { return nil }
+                file.framePosition = frame; try file.read(into: buffer)
+                guard let channels = buffer.floatChannelData else { return nil }
+                let channelCount = Int(format.channelCount)
+                for i in stride(from: 0, to: Int(buffer.frameLength), by: 4) {
+                    var value: Float = 0
+                    for channel in 0..<channelCount { value += channels[channel][i] }
+                    samples.append(value / Float(channelCount))
+                }
+                frame += AVAudioFramePosition(buffer.frameLength)
+            }
+        } catch { return nil }
+        guard let result = TempoDetection.estimate(samples: samples, sampleRate: format.sampleRate / 4) else { return nil }
+        return result
+    }
+    func setMetronomeEnabled(_ enabled: Bool) {
+        metronomeEnabled = enabled; lastScheduledBeat = -1
+        if !enabled { clickPlayer.stop() }
+        save()
+    }
+    func setMetronomeVolume(_ value: Double) {
+        metronomeVolume = min(1, max(0, value.isFinite ? value : 0.7))
+        clickPlayer.volume = Float(metronomeVolume)
+        save()
+    }
+    func saveTempoSettings() { save() }
+    private func scheduleNextMetronomeClick(nodeTime: AVAudioTime, playerTime: AVAudioTime) {
+        guard metronomeEnabled, let clickBuffer, bpm > 0 else { return }
+        let secondsPerBeat = 60 / bpm
+        let beat = Int64(floor(position / secondsPerBeat)) + 1
+        guard beat != lastScheduledBeat else { return }
+        let secondsUntilBeat = max(0, Double(beat) * secondsPerBeat - position) / max(speed, 0.01)
+        // Both player nodes share the engine's host clock. Schedule against the
+        // playback node's render time so enabling the click during playback stays
+        // synchronized without changing the engine graph.
+        let hostTicks = AVAudioTime.hostTime(forSeconds: secondsUntilBeat)
+        let targetHostTime = nodeTime.hostTime.addingReportingOverflow(hostTicks)
+        guard !targetHostTime.overflow else { return }
+        let when = AVAudioTime(hostTime: targetHostTime.partialValue)
+        clickPlayer.scheduleBuffer(clickBuffer, at: when, options: [], completionHandler: nil)
+        if !clickPlayer.isPlaying { clickPlayer.play() }
+        lastScheduledBeat = beat
+        _ = playerTime
+    }
+    private static func makeClickBuffer() -> AVAudioPCMBuffer? {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
+        let length = 2_205
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(length)), let channel = buffer.floatChannelData?[0] else { return nil }
+        buffer.frameLength = AVAudioFrameCount(length)
+        for i in 0..<length { channel[i] = Float(exp(-Double(i) / 400) * sin(2 * .pi * 1_600 * Double(i) / 44_100) * 0.35) }
+        return buffer
     }
     func setVolume(_ value: Double) {
         volume = min(max(value, 0), 1)
-        engine.mainMixerNode.outputVolume = Float(volume)
+        player.volume = Float(volume)
+    }
+    func updateAutoSpeedSettings(_ settings: AutoSpeedSettings) {
+        let wasEnabled = autoSpeedSettings.isEnabled
+        autoSpeedSettings = settings
+        loopSpeedProgression.reset()
+        if settings.isEnabled, activeLoop != nil {
+            setSpeed(min(max(speed, min(settings.minimumSpeed, settings.maximumSpeed)), max(settings.minimumSpeed, settings.maximumSpeed)))
+        } else if wasEnabled && !settings.isEnabled {
+            setSpeed(1)
+        }
+        save()
+    }
+    func setRepeatTrack(_ enabled: Bool) {
+        repeatTrack = enabled
+        loopSpeedProgression.reset()
+        disableAutoSpeedIfUnavailable()
     }
     func setPitch(_ value: Double) { pitch = value; timePitch.pitch = Float(value * 100) }
     func setEQ() { eq.bands[0].gain = Float(lowGain); eq.bands[1].gain = Float(midGain); eq.bands[2].gain = Float(highGain) }
@@ -164,13 +294,29 @@ struct SessionData: Codable { var markers: [Marker] = []; var loops: [LoopPoint]
         let upper = min(max(lower + 0.1, end), duration)
         guard upper > lower else { return }
         let loop = LoopPoint(name: "Loop \(loops.count + 1)", start: lower, end: upper)
-        loops.append(loop); selectedLoop = loop.id; seek(lower); save()
+        loops.append(loop); selectedLoop = loop.id; loopSpeedProgression.reset(); constrainSpeedToAutoLimits(); seek(lower); save()
     }
-    func selectLoop(_ loop: LoopPoint) { selectedLoop = loop.id; seek(loop.start) }
+    func selectLoop(_ loop: LoopPoint) { selectedLoop = loop.id; loopSpeedProgression.reset(); constrainSpeedToAutoLimits(); seek(loop.start); save() }
     func updateLoopName(_ loop: LoopPoint, _ name: String) { guard let i = loops.firstIndex(where: {$0.id == loop.id}) else { return }; loops[i].name = name; save() }
-    func removeLoop(_ loop: LoopPoint) { loops.removeAll{$0.id == loop.id}; if selectedLoop == loop.id { selectedLoop = nil }; save() }
+    func removeLoop(_ loop: LoopPoint) {
+        loops.removeAll{$0.id == loop.id}
+        if selectedLoop == loop.id { selectedLoop = nil; loopSpeedProgression.reset() }
+        disableAutoSpeedIfUnavailable()
+        save()
+    }
     func jumpMarker(_ marker: Marker) { seek(marker.time) }
-    private func save() { guard let bookmarkURL, let data = try? JSONEncoder().encode(SessionData(markers: markers, loops: loops)) else { return }; try? data.write(to: bookmarkURL, options: .atomic) }
+    private func save() { guard let bookmarkURL, let data = try? JSONEncoder().encode(SessionData(markers: markers, loops: loops, autoSpeedSettings: autoSpeedSettings, bpm: bpm, bpmIsManual: bpmIsManual, metronomeEnabled: metronomeEnabled, metronomeVolume: metronomeVolume)) else { return }; try? data.write(to: bookmarkURL, options: .atomic) }
+    private func constrainSpeedToAutoLimits() {
+        guard autoSpeedSettings.isEnabled else { return }
+        setSpeed(min(max(speed, min(autoSpeedSettings.minimumSpeed, autoSpeedSettings.maximumSpeed)), max(autoSpeedSettings.minimumSpeed, autoSpeedSettings.maximumSpeed)))
+    }
+    var autoSpeedAvailable: Bool { repeatTrack || activeLoop != nil }
+    private func disableAutoSpeedIfUnavailable() {
+        guard !autoSpeedAvailable, autoSpeedSettings.isEnabled else { return }
+        var settings = autoSpeedSettings
+        settings.isEnabled = false
+        updateAutoSpeedSettings(settings)
+    }
     func analyze(at time: Double) {
         guard let file else { spectrum = []; return }
         let rate = file.processingFormat.sampleRate; let size = 4096
@@ -199,6 +345,7 @@ struct ContentView: View {
     @State private var loopDragEnd: Double?
     @State private var loopSelection: (start: Double, end: Double)?
     @State private var analysisPresented = false
+    @State private var autoSpeedPresented = false
     @State private var isDropTarget = false
     var body: some View {
         VStack(spacing: 0) {
@@ -226,7 +373,8 @@ struct ContentView: View {
             }
         }
         .onDrop(of: [UTType.fileURL], isTargeted: $isDropTarget, perform: loadDroppedAudio)
-        .sheet(isPresented: $analysisPresented) { analysisPanel.frame(width: 360, height: 520).padding(20) }
+        .sheet(isPresented: $analysisPresented) { analysisPanel.frame(width: 360, height: 620).padding(20) }
+        .sheet(isPresented: $autoSpeedPresented) { autoSpeedPanel.frame(width: 380, height: 390).padding(20) }
         .alert("Error", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) { Button("OK") { model.errorMessage = nil } } message: { Text(model.errorMessage ?? "") }
     }
     private var header: some View {
@@ -376,16 +524,61 @@ struct ContentView: View {
             Button { model.seek(0) } label: { Image(systemName: "backward.end.fill") }.help("Go to beginning").disabled(model.duration == 0)
             Button { model.togglePlayback() } label: { Image(systemName: model.isPlaying ? "pause.fill" : "play.fill").font(.title3).frame(width: 44, height: 38) }.buttonStyle(.borderedProminent).keyboardShortcut(.space, modifiers: [])
             Button { model.seek(model.duration) } label: { Image(systemName: "forward.end.fill") }.help("Go to end").disabled(model.duration == 0)
-            Toggle(isOn: $model.repeatTrack) { Image(systemName: "repeat.1") }.toggleStyle(.button).help("Repeat track")
+            Toggle(isOn: Binding(get: { model.repeatTrack }, set: { model.setRepeatTrack($0) })) { Image(systemName: "repeat.1") }.toggleStyle(.button).help("Repeat track")
             Button { adjustSpeed(by: -0.1) } label: { Image(systemName: "minus") }.help("Slow down")
             Text(String(format: "%.0f%%", model.speed * 100)).font(.system(.caption, design: .monospaced)).frame(width: 42)
             Button { adjustSpeed(by: 0.1) } label: { Image(systemName: "plus") }.help("Speed up")
+            Button { autoSpeedPresented = true } label: { Label("Auto Speed", systemImage: "speedometer") }
+                .buttonStyle(.bordered)
+                .tint(model.autoSpeedSettings.isEnabled ? .blue : .primary)
+                .disabled(!model.autoSpeedAvailable)
+                .help(model.autoSpeedAvailable ? "Configure automatic speed progression" : "Enable Repeat Track or select a loop to use Auto Speed")
             Image(systemName: model.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill").foregroundStyle(.secondary)
             Slider(value: Binding(get: { model.volume }, set: { model.setVolume($0) }), in: 0...1)
                 .frame(width: 110)
                 .help("Volume: \(Int(model.volume * 100))%")
             Spacer()
         }
+    }
+    private var autoSpeedPanel: some View {
+        Form {
+            if model.activeLoop == nil {
+                Label("Select a loop or enable Repeat Track to use Auto Speed.", systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Toggle("Enable automatic speed changes", isOn: autoSpeedBinding(\.isEnabled))
+            Picker("Direction", selection: autoSpeedBinding(\.direction)) {
+                Text("Increase").tag(AutoSpeedDirection.increase)
+                Text("Decrease").tag(AutoSpeedDirection.decrease)
+            }
+            Stepper("Repeats per change: \(model.autoSpeedSettings.repetitionsPerStep)", value: autoSpeedBinding(\.repetitionsPerStep), in: 1...20)
+            Stepper("Speed step: \(model.autoSpeedSettings.stepPercent)%", value: autoSpeedBinding(\.stepPercent), in: 1...25)
+            VStack(alignment: .leading) {
+                Text("Minimum speed: \(Int(model.autoSpeedSettings.minimumSpeed * 100))%")
+                Slider(value: autoSpeedBinding(\.minimumSpeed), in: 0.25...max(0.25, model.autoSpeedSettings.maximumSpeed - 0.05), step: 0.05)
+            }
+            VStack(alignment: .leading) {
+                Text("Maximum speed: \(Int(model.autoSpeedSettings.maximumSpeed * 100))%")
+                Slider(value: autoSpeedBinding(\.maximumSpeed), in: min(2, model.autoSpeedSettings.minimumSpeed + 0.05)...2.0, step: 0.05)
+            }
+            HStack {
+                Text("Current speed: \(Int(model.speed * 100))%")
+                Spacer()
+                Button("Done") { autoSpeedPresented = false }
+            }
+        }
+        .formStyle(.grouped)
+    }
+    private func autoSpeedBinding<Value>(_ keyPath: WritableKeyPath<AutoSpeedSettings, Value>) -> Binding<Value> {
+        Binding(
+            get: { model.autoSpeedSettings[keyPath: keyPath] },
+            set: { value in
+                var settings = model.autoSpeedSettings
+                settings[keyPath: keyPath] = value
+                model.updateAutoSpeedSettings(settings)
+            }
+        )
     }
     private func adjustSpeed(by amount: Double) {
         let adjusted = min(2, max(0.25, ((model.speed + amount) * 100).rounded() / 100))
@@ -415,7 +608,8 @@ struct ContentView: View {
                 Text("Use this analysis as a listening aid. Harmonics and complex sounds still require listening by ear.").font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-        }.padding(16)
+        }
+        .padding(16)
     }
     private func eqRow(_ label: String, value: Binding<Double>) -> some View {
         HStack(spacing: 7) { Text(label).font(.caption).frame(width: 42, alignment: .leading); Slider(value: value, in: -12...12); Text(String(format:"%+.0f",value.wrappedValue)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 30, alignment: .trailing) }

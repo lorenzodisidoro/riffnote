@@ -7,22 +7,14 @@ APP_BUNDLE="$ROOT/.build/installer/$APP_NAME.app"
 PKG_ROOT="$ROOT/.build/installer/pkgroot"
 ICON_FILE="$ROOT/assets/AppIcon.icns"
 OUTPUT="$ROOT/dist/$APP_NAME-Installer.pkg"
-ARM_PRODUCT="$ROOT/.build/DerivedData/Build/Products/Release/$APP_NAME"
-INTEL_PRODUCT="$ROOT/.build/IntelDerivedData/Build/Products/Release/$APP_NAME"
+ARM_BUILD_PATH="$ROOT/.build/Arm64"
+INTEL_BUILD_PATH="$ROOT/.build/x86_64"
+ARM_PRODUCT="$ARM_BUILD_PATH/out/Products/Release/$APP_NAME"
+INTEL_PRODUCT="$INTEL_BUILD_PATH/out/Products/Release/$APP_NAME"
 
 cd "$ROOT"
-if [[ ! -x "$ARM_PRODUCT" || Package.swift -nt "$ARM_PRODUCT" || sources/riffnote/RiffnoteApp.swift -nt "$ARM_PRODUCT" ]]; then
-  xcodebuild -scheme "$APP_NAME" -configuration Release \
-    -destination 'platform=macOS' \
-    -derivedDataPath .build/DerivedData \
-    DEBUG_INFORMATION_FORMAT=dwarf build
-fi
-if [[ ! -x "$INTEL_PRODUCT" || Package.swift -nt "$INTEL_PRODUCT" || sources/riffnote/RiffnoteApp.swift -nt "$INTEL_PRODUCT" ]]; then
-  xcodebuild -scheme "$APP_NAME" -configuration Release \
-    -destination 'platform=macOS,arch=x86_64' \
-    -derivedDataPath .build/IntelDerivedData \
-    DEBUG_INFORMATION_FORMAT=dwarf build
-fi
+swift build --configuration release --triple arm64-apple-macosx14.0 --build-path "$ARM_BUILD_PATH"
+swift build --configuration release --triple x86_64-apple-macosx14.0 --build-path "$INTEL_BUILD_PATH"
 
 rm -rf "$APP_BUNDLE" "$PKG_ROOT"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$PKG_ROOT" "$ROOT/dist"
